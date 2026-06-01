@@ -16,6 +16,7 @@
 # under the License.
 """Tests for examples/utils.py - YAML config loading and content assembly."""
 
+import ast
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
@@ -204,3 +205,52 @@ def test_load_examples_from_configs_defaults(
         force_data=False,
     )
     mock_command.run.assert_called_once()
+
+
+def test_load_configs_from_directory_uses_safe_yaml_loading() -> None:
+    """load_configs_from_directory must use yaml.safe_load, not yaml.Loader.
+
+    Using the full yaml.Loader allows deserialization of arbitrary Python
+    objects, which is flagged by Bandit as B506.  The metadata YAML in
+    example configs only contains plain scalars and mappings, so safe_load
+    is sufficient and avoids the security risk.
+
+    This test parses the source file's AST to verify yaml.safe_load is used
+    instead of yaml.load with Loader=yaml.Loader.
+    """
+    utils_path = (
+        Path(__file__).resolve().parents[3] / "superset" / "examples" / "utils.py"
+    )
+    source = utils_path.read_text()
+    tree = ast.parse(source)
+
+    # Find the load_configs_from_directory function node
+    func_node = None
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "load_configs_from_directory"
+        ):
+            func_node = node
+            break
+
+    assert func_node is not None, "load_configs_from_directory not found in utils.py"
+
+    for node in ast.walk(func_node):
+        if isinstance(node, ast.Call):
+            call_src = ast.dump(node.func)
+            assert (
+                "yaml.Loader" not in call_src
+            ), "load_configs_from_directory must not reference yaml.Loader"
+
+            if "yaml.load" in call_src and "yaml.safe_load" not in call_src:
+                raise AssertionError(
+                    "load_configs_from_directory must use yaml.safe_load, "
+                    "not the unsafe yaml.load"
+                )
+
+    assert any(
+        "safe_load" in ast.dump(node)
+        for node in ast.walk(func_node)
+        if isinstance(node, ast.Call)
+    ), "load_configs_from_directory must call yaml.safe_load"
